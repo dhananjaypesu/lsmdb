@@ -1,0 +1,5 @@
+bin/
+testdata-tmp/
+coverage.out
+*.test
+benchdata/
