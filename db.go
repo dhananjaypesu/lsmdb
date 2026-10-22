@@ -244,11 +244,28 @@ func (db *DB) saveManifest() error {
 	m := &version.Manifest{
 		NextFileNum:  db.nextNum,
 		LastSequence: db.lastSeq,
-		LogNum:       db.logw.Num(),
+		LogNum:       db.oldestUnflushedLogLocked(),
 		Levels:       db.current.Clone().Levels,
 	}
 	db.mu.RUnlock()
 	return version.Save(db.dir, m)
+}
+
+// oldestUnflushedLogLocked is the first log segment recovery must replay: the
+// oldest one backing a memtable whose contents are not yet in a table.
+//
+// Recording the active log here instead would be wrong whenever a frozen
+// memtable is still waiting to flush: its records live only in an older
+// segment, and a reopen that started from the active one would skip them.
+// The caller must hold db.mu.
+func (db *DB) oldestUnflushedLogLocked() uint64 {
+	oldest := db.mem.LogNum()
+	for _, m := range db.imm {
+		if m.LogNum() < oldest {
+			oldest = m.LogNum()
+		}
+	}
+	return oldest
 }
 
 // ---------------------------------------------------------------------------

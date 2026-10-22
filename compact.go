@@ -139,12 +139,7 @@ func (db *DB) allocFileNum() uint64 {
 // table, or a crash would lose them.
 func (db *DB) removeStaleLogs() {
 	db.mu.RLock()
-	threshold := db.mem.LogNum()
-	for _, m := range db.imm {
-		if m.LogNum() < threshold {
-			threshold = m.LogNum()
-		}
-	}
+	threshold := db.oldestUnflushedLogLocked()
 	db.mu.RUnlock()
 
 	entries, err := os.ReadDir(db.dir)

@@ -7,6 +7,8 @@ import (
 	"math/rand"
 	"sort"
 	"testing"
+
+	"github.com/dhananjaypesu/lsmdb/internal/version"
 )
 
 // crash abandons the database the way a power loss would: the write-ahead log
@@ -482,5 +484,57 @@ func TestConcurrentReadersAndWriter(t *testing.T) {
 		if err := <-errCh; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestManifestReplaysUnflushedMemtables pins down the cause of a rare data
+// loss on reopen: the manifest recorded the active log as the replay start
+// even while an older frozen memtable was still waiting to be flushed, so a
+// reopen skipped that memtable's log. Holding workMu keeps the background
+// flush from running, which makes the window deterministic.
+func TestManifestReplaysUnflushedMemtables(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir, 4<<10)
+
+	db.workMu.Lock()
+	const n = 2000
+	for i := 0; i < n; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("key%05d", i)), []byte(fmt.Sprintf("val%05d", i))); err != nil {
+			db.workMu.Unlock()
+			t.Fatal(err)
+		}
+	}
+
+	db.mu.RLock()
+	frozen := len(db.imm)
+	oldest := db.oldestUnflushedLogLocked()
+	db.mu.RUnlock()
+	if frozen == 0 {
+		db.workMu.Unlock()
+		t.Fatal("expected frozen memtables waiting to flush")
+	}
+
+	if err := db.saveManifest(); err != nil {
+		db.workMu.Unlock()
+		t.Fatal(err)
+	}
+	m, err := version.Load(dir)
+	if err != nil {
+		db.workMu.Unlock()
+		t.Fatal(err)
+	}
+	if m.LogNum != oldest {
+		db.workMu.Unlock()
+		t.Fatalf("manifest replays from log %d; oldest unflushed log is %d", m.LogNum, oldest)
+	}
+
+	// Recovery from exactly this state must see every key.
+	db.workMu.Unlock()
+	db.crash()
+
+	db = openTestDB(t, dir, 4<<10)
+	defer db.Close()
+	for i := 0; i < n; i++ {
+		mustGet(t, db, fmt.Sprintf("key%05d", i), fmt.Sprintf("val%05d", i))
 	}
 }
