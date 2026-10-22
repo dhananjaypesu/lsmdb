@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 
 	"github.com/dhananjaypesu/lsmdb/internal/keys"
 )
@@ -45,7 +46,20 @@ type Table struct {
 // consulting every file.
 type Version struct {
 	Levels [][]Table `json:"levels"`
+
+	// pins counts readers currently using this version. While it is above
+	// zero, none of the tables it lists may be deleted.
+	pins atomic.Int64
 }
+
+// Pin marks the version as in use by a reader.
+func (v *Version) Pin() { v.pins.Add(1) }
+
+// Unpin releases a Pin and reports whether the version is now unused.
+func (v *Version) Unpin() bool { return v.pins.Add(-1) == 0 }
+
+// Pinned reports whether any reader is still using the version.
+func (v *Version) Pinned() bool { return v.pins.Load() > 0 }
 
 func NewVersion() *Version {
 	return &Version{Levels: make([][]Table, NumLevels)}

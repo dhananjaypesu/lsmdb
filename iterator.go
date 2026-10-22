@@ -48,8 +48,11 @@ func (db *DB) newIterAt(seq uint64) (*Iterator, error) {
 	}
 	mem := db.mem
 	imm := append([]*memtable.Memtable(nil), db.imm...)
-	cur := db.current
+	cur := db.pinCurrentLocked()
 	db.mu.RUnlock()
+	// The pin only has to last until every table below is acquired: from then
+	// on the table cache's reference counts keep the files readable.
+	defer db.unpin(cur)
 
 	// Newest source first; the merge relies on that ordering to break ties.
 	sources := []iter.Iterator{mem.NewIter()}

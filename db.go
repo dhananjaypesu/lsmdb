@@ -82,6 +82,14 @@ type DB struct {
 	snapMu    sync.Mutex
 	snapshots map[*Snapshot]struct{}
 
+	// pinMu guards superseded versions that readers still hold and the
+	// retired tables waiting for those readers to finish (see pin.go).
+	// Lock order: db.mu before pinMu.
+	pinMu           sync.Mutex
+	superseded      []*version.Version
+	pendingObsolete []uint64
+	pendingCount    atomic.Int64
+
 	// workMu serializes flushes and compactions. Both rewrite the level
 	// structure and the manifest, and a caller's Flush or Compact must not
 	// run concurrently with the background worker doing the same thing.
@@ -402,8 +410,9 @@ func (db *DB) getAt(key []byte, seq uint64) ([]byte, error) {
 	}
 	mem := db.mem
 	imm := append([]*memtable.Memtable(nil), db.imm...)
-	cur := db.current
+	cur := db.pinCurrentLocked()
 	db.mu.RUnlock()
+	defer db.unpin(cur)
 
 	if v, deleted, found := mem.Get(key, seq); found {
 		if deleted {
@@ -586,6 +595,18 @@ func (db *DB) Close() error {
 		err = serr
 	}
 	db.cache.closeAll()
+
+	// Tables still waiting on a reader are already gone from the manifest;
+	// with every reader closed above, nothing can need them any more.
+	db.pinMu.Lock()
+	for _, num := range db.pendingObsolete {
+		if rerr := os.Remove(version.TablePath(db.dir, num)); rerr != nil && !os.IsNotExist(rerr) && err == nil {
+			err = rerr
+		}
+	}
+	db.pendingObsolete, db.superseded = nil, nil
+	db.pendingCount.Store(0)
+	db.pinMu.Unlock()
 	return err
 }
 

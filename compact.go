@@ -114,7 +114,7 @@ func (db *DB) flushOldestMemtable() error {
 		Smallest: meta.Smallest, Largest: meta.Largest, Entries: meta.Entries,
 	})
 	next.SortLevel(0)
-	db.current = next
+	db.installVersionLocked(next)
 	db.imm = db.imm[1:]
 	db.mu.Unlock()
 
@@ -288,21 +288,16 @@ func (db *DB) runCompaction(c compaction) error {
 	next.Levels[outputLevel] = append(next.Levels[outputLevel], produced...)
 	next.SortLevel(c.level)
 	next.SortLevel(outputLevel)
-	db.current = next
+	db.installVersionLocked(next)
 	db.mu.Unlock()
 
 	if err := db.saveManifest(); err != nil {
 		return err
 	}
 
-	// The manifest no longer references the inputs, so they can go. Readers
-	// still using them keep working until they let go.
-	for _, t := range append(append([]version.Table(nil), c.inputs...), c.overlaps...) {
-		if err := db.cache.markObsolete(t.FileNum); err != nil {
-			return err
-		}
-	}
-	return nil
+	// The manifest no longer references the inputs, so they can go once no
+	// reader still holds a version that lists them.
+	return db.retireTables(append(append([]version.Table(nil), c.inputs...), c.overlaps...))
 }
 
 // writeCompactionOutput drains the merged stream into new tables, discarding

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -483,6 +485,133 @@ func TestConcurrentReadersAndWriter(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		if err := <-errCh; err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+// TestCompactionKeepsTablesOfPinnedVersion is the deterministic form of the
+// race TestConcurrentReadersAndWriter used to hit only occasionally: a reader
+// takes a version, compaction retires that version's tables, and the reader
+// then opens one of them. The file must still be there until the reader lets
+// go of the version.
+func TestCompactionKeepsTablesOfPinnedVersion(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir, 16<<10)
+	defer db.Close()
+
+	write := func(round int) {
+		for i := 0; i < 500; i++ {
+			k := []byte(fmt.Sprintf("key%05d", i))
+			if err := db.Set(k, []byte(fmt.Sprintf("v%d", round))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1)
+
+	db.mu.RLock()
+	pinned := db.pinCurrentLocked()
+	db.mu.RUnlock()
+
+	var oldTables []version.Table
+	for _, level := range pinned.Levels {
+		oldTables = append(oldTables, level...)
+	}
+	if len(oldTables) == 0 {
+		t.Fatal("expected tables in the pinned version")
+	}
+
+	for round := 2; round <= 6; round++ {
+		write(round)
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Compaction has replaced the pinned version's tables, but the reader
+	// holding it must still be able to open every one of them.
+	for _, tbl := range oldTables {
+		if _, _, _, err := db.searchTable(tbl, []byte("key00000"), ^uint64(0)>>8); err != nil {
+			t.Fatalf("table %d of a pinned version is unreadable: %v", tbl.FileNum, err)
+		}
+	}
+
+	db.unpin(pinned)
+	for _, tbl := range oldTables {
+		if inCurrent(db, tbl.FileNum) {
+			continue
+		}
+		if _, err := os.Stat(version.TablePath(dir, tbl.FileNum)); !os.IsNotExist(err) {
+			t.Fatalf("retired table %d still on disk after unpin (stat err %v)", tbl.FileNum, err)
+		}
+	}
+
+	if v, err := db.Get([]byte("key00000")); err != nil || string(v) != "v6" {
+		t.Fatalf("Get after compaction = %q, %v; want v6", v, err)
+	}
+}
+
+func inCurrent(db *DB, fileNum uint64) bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	for _, level := range db.current.Levels {
+		for _, t := range level {
+			if t.FileNum == fileNum {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestCloseRemovesTablesHeldByReaders checks that a table whose deletion was
+// deferred for a reader does not outlive the database as an orphan file.
+func TestCloseRemovesTablesHeldByReaders(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir, 16<<10)
+
+	for round := 1; round <= 6; round++ {
+		for i := 0; i < 500; i++ {
+			if err := db.Set([]byte(fmt.Sprintf("key%05d", i)), []byte(fmt.Sprintf("v%d", round))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if round == 1 {
+			db.mu.RLock()
+			db.pinCurrentLocked() // a reader that never lets go
+			db.mu.RUnlock()
+		}
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if db.pendingCount.Load() == 0 {
+		t.Fatal("expected compaction to defer deleting the pinned version's tables")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	live := make(map[string]bool)
+	m, err := version.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, level := range m.Levels {
+		for _, tbl := range level {
+			live[filepath.Base(version.TablePath(dir, tbl.FileNum))] = true
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "*.sst"))
+	for _, f := range files {
+		if !live[filepath.Base(f)] {
+			t.Errorf("orphan table left after Close: %s", filepath.Base(f))
 		}
 	}
 }
